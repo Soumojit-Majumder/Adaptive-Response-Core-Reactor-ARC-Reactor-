@@ -12,6 +12,9 @@
     MPU6050: VCC->3V3   GND->GND  SDA->GPIO4     SCL->GPIO5  AD0->GND
     TTP223 touch module: VCC->3V3  GND->GND  I/O->GPIO1
     Blue pixel LED (WS2812 / NeoPixel): VCC->5V, GND->GND, DIN->330 ohm->GPIO10
+    Battery voltage divider (optional): BAT+ -> 10k -> GPIO0 (ADC1_CH0) -> 4.7k -> GND (0-4.2V -> 0-1.34V)
+    Charging detect (optional): charger 5V/STAT -> GPIO20 (HIGH=charging; set CHARGE_ACTIVE_HIGH=false for active-LOW CHRG)
+    Power sensor (optional): INA219 on I2C SDA->GPIO4, SCL->GPIO5 (addr 0x40)
 
   Touch pad: double tap = system ON (blue LED lights).
              double tap again = LED off + deep sleep. Double tap to wake.
@@ -23,6 +26,7 @@
 #include <WiFi.h>
 #include <esp_http_server.h>
 #include <esp_sleep.h>
+#include <esp_idf_version.h>
 #include <esp_timer.h>
 #include <Wire.h>
 #include <Preferences.h>
@@ -44,7 +48,14 @@ constexpr int   PIN_OUT = 3, PIN_LOP = 6, PIN_LON = 7;   // AD8232
 constexpr int   PIN_SDA = 4, PIN_SCL = 5;                // MPU6050
 constexpr int   PIN_TOUCH = 1;         // must be GPIO0..5 to wake from deep sleep
 constexpr int   PIN_LED = 10;          // DIN of the blue pixel LED (WS2812 / NeoPixel)
-constexpr uint8_t LED_BLUE = 40;       // pixel brightness 0..255 (255 is blinding)
+// Battery & power (ESP32-C3 Super Mini safe pins; avoids strapping pins and ADC2)
+constexpr int     PIN_BAT_ADC = 0;         // ADC1_CH0 (GPIO0) for battery voltage divider
+constexpr int     PIN_CHARGE_DETECT = 20;  // GPIO20 (U0RXD, free with USB CDC) for charge detect
+constexpr bool    CHARGE_ACTIVE_HIGH = true; // false if wired to active-LOW open-drain CHRG pin (uses INPUT_PULLUP)
+constexpr float   BAT_R1_KOHM = 10.0f;     // upper divider resistor BAT+ -> GPIO0
+constexpr float   BAT_R2_KOHM = 4.7f;      // lower divider resistor GPIO0 -> GND
+constexpr uint8_t INA219_ADDR = 0x40;      // optional I2C shunt current/power monitor
+constexpr uint8_t LED_BLUE = 255;       // pixel brightness 0..255 (255 is blinding)
 // Core 3.x calls it rgbLedWrite, core 2.x calls it neopixelWrite.
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   #define LED_SET(r, g, b) rgbLedWrite(PIN_LED, r, g, b)
@@ -81,10 +92,23 @@ volatile int      pitchDeg = 0, rollDeg = 0;
 volatile bool     sleeping = false;
 
 RTC_DATA_ATTR uint32_t stepsRtc = 0;        // survives deep sleep
+RTC_DATA_ATTR float batV_prev = 0.0f;       // previous battery voltage (survives deep sleep)
 bool imuStarted = false;
 uint32_t activatedAt = 0;
+// Battery & power state
+volatile float batV = 0.0f;                 // current battery voltage (V)
+volatile float batPct = -1.0f;              // estimated battery percentage (0-100, -1 if no voltage sensor)
+volatile bool  charging = false;            // true when external 5V charger is active
+volatile float batPowerW = 0.0f;            // power consumption (W)
+volatile float batCurrentMa = 0.0f;         // current draw (mA)
+volatile bool  batAdcPresent = false;       // true when voltage divider is detected on GPIO0
+volatile bool  inaOk = false;               // true when INA219 is detected on I2C 0x40
+volatile uint32_t lastHttpActivityMs = 0;   // tracks active dashboard streaming for power estimate
+bool ledActive = false;
 httpd_handle_t web = nullptr;
 Preferences prefs;
+void sampleBatteryAdc();
+void inaSample();
 
 // ---------------- small vector helpers ----------------
 struct V3 { float x, y, z; };
@@ -186,6 +210,7 @@ void sampler(void*) {
       uint64_t nu = esp_timer_get_time();
       fsMeas = 250.0f * 1e6f / (float)(nu - fsT0);
       fsT0 = nu; fsCount = 0;
+      sampleBatteryAdc();                           // read battery ADC on same task to avoid ADC1 contention
     }
 
     if (digitalRead(PIN_LOP) || digitalRead(PIN_LON)) {   // electrode off
@@ -281,7 +306,7 @@ void imuTask(void*) {
   float mavg = 1.0f, ds = 0;
   bool armed = true, first = true;
   uint32_t lastStep = 0, seq = 0, candN = 0;
-  uint8_t cand = P_UNKNOWN;
+  uint8_t cand = P_UNKNOWN, inaDiv = 0;
 
   for (;;) {
     vTaskDelayUntil(&t, pdMS_TO_TICKS(20));            // 20 ms = 50 Hz
@@ -320,7 +345,123 @@ void imuTask(void*) {
       if (seq == 5) steps = steps + 5; else if (seq > 5) steps = steps + 1;
     }
     walking = (seq >= 5) && (now - lastStep < 2000);
+    if (inaOk && ++inaDiv >= 50) { inaDiv = 0; inaSample(); }
   }
+}
+
+// ---------------- battery, charging & power telemetry ----------------
+// Typical 3.7V Li-ion OCV / light-load curve: {voltage, percent}
+static float voltageToPct(float v) {
+  static const float pts[][2] = {
+    {4.20f, 100.0f}, {4.12f, 92.0f}, {4.05f, 84.0f}, {3.98f, 75.0f},
+    {3.90f, 62.0f},  {3.82f, 48.0f}, {3.75f, 34.0f}, {3.68f, 20.0f},
+    {3.60f, 10.0f},  {3.45f, 3.0f},  {3.25f, 0.0f}
+  };
+  if (v >= pts[0][0]) return 100.0f;
+  constexpr int N = sizeof(pts) / sizeof(pts[0]);
+  if (v <= pts[N - 1][0]) return 0.0f;
+  for (int i = 0; i < N - 1; i++) {
+    if (v >= pts[i + 1][0]) {
+      float t = (v - pts[i + 1][0]) / (pts[i][0] - pts[i + 1][0]);
+      return pts[i + 1][1] + t * (pts[i][1] - pts[i + 1][1]);
+    }
+  }
+  return 0.0f;
+}
+
+static bool inaWrite16(uint8_t reg, uint16_t val) {
+  Wire.beginTransmission(INA219_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(val >> 8));
+  Wire.write((uint8_t)(val & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+static bool inaRead16(uint8_t reg, uint16_t& out) {
+  Wire.beginTransmission(INA219_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)INA219_ADDR, 2, 1) != 2) return false;
+  out = ((uint16_t)Wire.read() << 8) | Wire.read();
+  return true;
+}
+
+void inaSample() {
+  uint16_t rawBus = 0, rawShunt = 0;
+  if (!inaRead16(0x02, rawBus) || !inaRead16(0x01, rawShunt)) return;
+  float busV = ((rawBus >> 3) * 4) * 0.001f;
+  float shuntMv = ((int16_t)rawShunt) * 0.01f;
+  float ma = fabsf(shuntMv / 0.1f);         // standard 0.1 ohm shunt on INA219 breakout
+  batCurrentMa = ma;
+  batPowerW = busV * ma * 0.001f;
+  if (!batAdcPresent && busV >= 2.60f && busV <= 4.45f) {
+    float cur = batV;
+    batV = (cur > 2.5f) ? (cur + (busV - cur) * 0.25f) : busV;
+    batPct = voltageToPct(charging ? (batV - 0.08f) : batV);
+  }
+}
+
+void sampleBatteryAdc() {
+  if (!batAdcPresent) return;
+  uint32_t sum = 0, lo = 5000, hi = 0;
+  for (int i = 0; i < 4; i++) {
+    uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC);
+    sum += mv;
+    if (mv < lo) lo = mv;
+    if (mv > hi) hi = mv;
+  }
+  float avgMv = sum / 4.0f;
+  float v = (avgMv / 1000.0f) * ((BAT_R1_KOHM + BAT_R2_KOHM) / BAT_R2_KOHM);
+  if (v < 2.40f || v > 4.60f || (hi - lo) > 180) return;
+  float cur = batV;
+  batV = (cur > 2.40f) ? (cur + (v - cur) * 0.20f) : v;
+  batPct = voltageToPct(charging ? (batV - 0.08f) : batV);
+}
+
+void updatePowerTelemetry() {
+  bool chg = CHARGE_ACTIVE_HIGH ? (digitalRead(PIN_CHARGE_DETECT) == HIGH)
+                                : (digitalRead(PIN_CHARGE_DETECT) == LOW);
+  charging = chg;
+  if (inaOk) return;                        // INA219 provides live measured current & watts
+
+  // Subsystem power model at 5V input when no INA219 shunt is attached
+  float ma5v = 72.0f;                       // ESP32-C3 CPU + Wi-Fi STA baseline
+  if (WiFi.getMode() != WIFI_STA || WiFi.softAPgetStationNum() > 0) ma5v += 22.0f;
+  if (millis() - lastHttpActivityMs < 600) ma5v += 11.0f;   // active telemetry TX burst
+  if (ledActive) ma5v += 18.0f * (LED_BLUE / 255.0f);       // WS2812 blue pixel
+  if (imuOk) ma5v += 3.6f;                                  // MPU6050
+  ma5v += 0.5f;                                             // AD8232 + TTP223
+  float watts = 5.0f * ma5v * 0.001f;
+  if (!chg) watts *= 1.13f;                                 // ~88% 3.7V->5V boost efficiency
+  batCurrentMa = ma5v;
+  batPowerW = watts;
+}
+
+void powerInit() {
+  pinMode(PIN_CHARGE_DETECT, CHARGE_ACTIVE_HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
+  // RC probe on PIN_BAT_ADC: floating pin stays <150 mV after pulldown; real divider recharges in <1 us.
+  pinMode(PIN_BAT_ADC, INPUT_PULLDOWN);
+  delay(2);
+  uint32_t mv = analogReadMilliVolts(PIN_BAT_ADC);
+  float vProbe = (mv / 1000.0f) * ((BAT_R1_KOHM + BAT_R2_KOHM) / BAT_R2_KOHM);
+  if (mv >= 250 && vProbe >= 2.50f && vProbe <= 4.55f) {
+    batAdcPresent = true;
+    batV = (batV_prev >= 2.50f && batV_prev <= 4.55f) ? batV_prev : vProbe;
+    batPct = voltageToPct(batV);
+    Serial.printf("Battery ADC detected on GPIO%d: %.2f V (%.0f%%)\n", PIN_BAT_ADC, (double)batV, (double)batPct);
+  } else {
+    batAdcPresent = false;
+    Serial.printf("Battery ADC not detected on GPIO%d (probe %lu mV) - using 5V rail status\n",
+                  PIN_BAT_ADC, (unsigned long)mv);
+  }
+  uint16_t cfg = 0;
+  if (inaRead16(0x00, cfg) && inaWrite16(0x00, 0x399F) && inaWrite16(0x05, 4096)) {
+    inaOk = true;
+    inaSample();
+    Serial.printf("INA219 detected at 0x%02X: %.2f W (%.0f mA)\n",
+                  INA219_ADDR, (double)batPowerW, (double)batCurrentMa);
+  }
+  updatePowerTelemetry();
 }
 
 // ---------------- web page ----------------
@@ -330,15 +471,61 @@ const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf
 :root{--line:#103a5a;--cy:#4cc9f0;--tx:#d9ecff;--mut:#6f8ea8;--red:#ff5a6e;--grn:#2de08a;--amb:#ffc247}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;color:var(--tx);font-family:system-ui,Segoe UI,Roboto,sans-serif;background:radial-gradient(1200px 600px at 50% -10%,#0b2238 0,#030810 62%) #030810}
-.mono,.chip,h2,.lab,summary,.sys,button{font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
+.mono,.chip,h2,.lab,summary,.sys,button,.pwr,.pstat,.psrc{font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace}
 header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:14px 18px;border-bottom:1px solid var(--line)}
 h1{margin:0;font-size:clamp(16px,3.4vw,24px);letter-spacing:.06em}h1 span{color:var(--cy);font-weight:400}
 .sys{display:flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.12em;color:var(--grn)}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--grn);box-shadow:0 0 10px var(--grn)}
 .sys.off{color:var(--red)}.sys.off .dot{background:var(--red);box-shadow:0 0 10px var(--red)}
-.chips{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.hdr-r{margin-left:auto;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
 .chip{border:1px solid var(--line);background:#06131f;border-radius:6px;padding:7px 10px;font-size:12px;color:var(--cy);letter-spacing:.08em}
 .chip.warn{color:var(--amb);border-color:#6b5320}
+.pwr{position:relative;display:flex;align-items:center;gap:10px;padding:6px 12px 6px 8px;border:1px solid var(--line);border-radius:10px;background:linear-gradient(135deg,#071929,#04101b);cursor:pointer;transition:border-color .3s,box-shadow .3s;user-select:none}
+.pwr:hover{border-color:var(--cy)}
+.pwr.chg{border-color:rgba(45,224,138,.55);animation:pGlow 2.2s ease-in-out infinite}
+.pwr.low{border-color:rgba(255,90,110,.65);animation:pWarn 1.2s ease-in-out infinite}
+.pcore{position:relative;width:36px;height:36px;flex:none;display:grid;place-items:center}
+.pcore svg{width:36px;height:36px}
+.pring{transform-origin:18px 18px;animation:pSpin 8s linear infinite}
+.pwr.chg .pring{animation-duration:2.4s}
+.pbolt{opacity:.18;transition:opacity .3s;transform-origin:18px 18px}
+.pwr.chg .pbolt{opacity:1;animation:pPulse 1.2s ease-in-out infinite}
+.pcol{display:flex;flex-direction:column;gap:4px;min-width:96px}
+.prow{display:flex;align-items:center;gap:6px;font-size:12px;line-height:1}
+.ppct{font-size:15px;font-weight:700;color:var(--cy)}
+.pwr.chg .ppct{color:var(--grn)}.pwr.low .ppct{color:var(--red)}
+.pvolt{font-size:11px;color:var(--mut)}
+.batico{position:relative;width:30px;height:14px;border:1.5px solid var(--cy);border-radius:3px;padding:1.5px;display:flex;align-items:center}
+.batico:after{content:"";position:absolute;right:-4.5px;top:3px;width:2.5px;height:5px;border-radius:0 2px 2px 0;background:var(--cy)}
+.pwr.chg .batico{border-color:var(--grn)}.pwr.chg .batico:after{background:var(--grn)}
+.pwr.low .batico{border-color:var(--red)}.pwr.low .batico:after{background:var(--red)}
+.batfill{position:relative;height:100%;width:0%;border-radius:1.5px;background:var(--cy);transition:width .5s ease,background .4s ease;overflow:hidden}
+.pwr.chg .batfill{background:linear-gradient(90deg,#1cc978,#2de08a)}
+.pwr.chg .batfill:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.55),transparent);animation:pFlow 1.3s linear infinite}
+.pwr.low .batfill{background:var(--red)}
+.pstat{display:inline-flex;align-items:center;gap:5px;font-size:10px;letter-spacing:.1em;padding:2px 6px;border-radius:4px;background:#0a2236;color:var(--cy);border:1px solid #134164;width:fit-content}
+.pstat i{width:6px;height:6px;border-radius:50%;background:var(--cy);box-shadow:0 0 6px var(--cy)}
+.pwr.chg .pstat{background:rgba(45,224,138,.12);color:var(--grn);border-color:rgba(45,224,138,.45)}
+.pwr.chg .pstat i{background:var(--grn);box-shadow:0 0 8px var(--grn);animation:pPulse 1s ease-in-out infinite}
+.pwr.low .pstat{background:rgba(255,90,110,.12);color:var(--red);border-color:rgba(255,90,110,.45)}
+.pwr.low .pstat i{background:var(--red);box-shadow:0 0 8px var(--red);animation:pPulse .9s ease-in-out infinite}
+.pwat{display:flex;flex-direction:column;align-items:flex-end;gap:4px;padding-left:10px;border-left:1px solid var(--line);min-width:88px}
+.pwval{font-size:14px;font-weight:700;color:var(--tx);display:flex;align-items:baseline;gap:4px}
+.psrc{font-size:9px;padding:1px 4px;border-radius:3px;background:#0b263c;color:var(--mut);letter-spacing:.08em}
+.pma{font-size:11px;color:var(--mut);display:flex;align-items:center;gap:6px}
+.pwave{display:inline-flex;align-items:flex-end;gap:2px;height:12px}
+.pwave i{width:2.5px;border-radius:1px;background:var(--cy);height:4px;transition:height .2s ease,opacity .2s ease}
+.pwr.chg .pwave i{background:var(--grn)}
+.ppop{display:none;position:absolute;right:0;top:calc(100% + 8px);width:min(310px,90vw);background:rgba(6,17,29,.97);border:1px solid var(--cy);border-radius:10px;padding:12px;z-index:30;box-shadow:0 12px 32px rgba(0,0,0,.6);cursor:default}
+.ppop.open{display:block}
+.ppop h3{margin:0 0 8px;font-size:11px;letter-spacing:.14em;color:var(--cy);display:flex;justify-content:space-between}
+.pspark{width:100%;height:34px;margin-top:8px;display:block;background:#040d17;border-radius:5px;border:1px solid #0d2a42}
+@keyframes pSpin{to{transform:rotate(360deg)}}
+@keyframes pFlow{0%{transform:translateX(-100%)}100%{transform:translateX(200%)}}
+@keyframes pPulse{0%,100%{opacity:.55;transform:scale(.92)}50%{opacity:1;transform:scale(1.08)}}
+@keyframes pGlow{0%,100%{box-shadow:0 0 6px rgba(45,224,138,.2)}50%{box-shadow:0 0 16px rgba(45,224,138,.5)}}
+@keyframes pWarn{0%,100%{box-shadow:0 0 6px rgba(255,90,110,.2)}50%{box-shadow:0 0 16px rgba(255,90,110,.55)}}
 main{padding:14px 18px 28px;display:grid;gap:14px}
 .panel{background:rgba(7,18,31,.88);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 h2{margin:0 0 10px;font-size:12px;letter-spacing:.16em;color:var(--cy)}
@@ -366,7 +553,35 @@ details summary{cursor:pointer;color:var(--cy);font-size:12px;letter-spacing:.16
 </style></head><body>
 <header><h1>ARC REACTOR MK-I <span>// TELEMETRY SYSTEM</span></h1>
 <div class="sys off" id="sys"><i class="dot"></i><span id="systxt">CONNECTING</span></div>
-<div class="chips"><div class="chip" id="cLink">LINK --</div><div class="chip" id="cLeads">LEADS --</div><div class="chip" id="cImu">IMU --</div></div></header>
+<div class="hdr-r">
+<div class="chips"><div class="chip" id="cLink">LINK --</div><div class="chip" id="cLeads">LEADS --</div><div class="chip" id="cImu">IMU --</div></div>
+<div class="pwr" id="pwrHud" title="Click for power & battery details">
+  <div class="pcore">
+    <svg viewBox="0 0 36 36">
+      <circle cx="18" cy="18" r="15" fill="none" stroke="#103a5a" stroke-width="2"/>
+      <circle class="pring" id="pRing" cx="18" cy="18" r="15" fill="none" stroke="#4cc9f0" stroke-width="2" stroke-dasharray="7 5"/>
+      <circle id="pArc" cx="18" cy="18" r="11" fill="none" stroke="#4cc9f0" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="69" stroke-dashoffset="0" transform="rotate(-90 18 18)"/>
+      <path class="pbolt" id="pBolt" d="M19 10l-5 9h4l-1 7 5-9h-4z" fill="#2de08a"/>
+    </svg>
+  </div>
+  <div class="pcol">
+    <div class="prow"><span class="ppct" id="pPct">--%</span><div class="batico"><div class="batfill" id="pFill"></div></div><span class="pvolt" id="pVolt">5V</span></div>
+    <div class="pstat" id="pState"><i></i><span id="pStateTxt">ON BATTERY</span></div>
+  </div>
+  <div class="pwat">
+    <div class="pwval"><span id="pWatt">-.-- W</span><span class="psrc" id="pSrc">EST</span></div>
+    <div class="pma"><span id="pMa">-- mA</span><span class="pwave" id="pWave"><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+  </div>
+  <div class="ppop" id="pPop">
+    <h3><span>REACTOR POWER CORE</span><span id="pPopMode">5V BOOST</span></h3>
+    <div class="kv"><span>SUPPLY STATE</span><b id="pPopState">--</b></div>
+    <div class="kv"><span>BATTERY CELL</span><b id="pPopBat">--</b></div>
+    <div class="kv"><span>POWER DRAW</span><b id="pPopPwr">--</b></div>
+    <div class="kv"><span>TELEMETRY SOURCE</span><b id="pPopSrc">--</b></div>
+    <svg class="pspark" id="pSpark" viewBox="0 0 120 30" preserveAspectRatio="none"><polyline id="pSparkLine" fill="none" stroke="#4cc9f0" stroke-width="1.6" points="0,15 120,15"/></svg>
+  </div>
+</div>
+</div></header>
 <main>
 <section class="panel"><div class="top"><h2>ECG LIVE</h2>
 <div class="hr"><span class="lab">HEART RATE</span><span id="bpm">--</span><span class="lab">BPM</span></div></div>
@@ -434,9 +649,50 @@ function frame(t){
 requestAnimationFrame(frame);
 const POSE=['DETECTING','UPRIGHT','LYING ON BACK','LYING ON STOMACH','UPSIDE DOWN','LYING ON SIDE','TILTED'];
 const ANG=[0,0,90,90,180,90,0];
+const pHist=[];let pPhase=0;
+$('pwrHud').addEventListener('click',e=>{e.stopPropagation();$('pPop').classList.toggle('open')});
+$('pPop').addEventListener('click',e=>e.stopPropagation());
+document.addEventListener('click',()=>$('pPop').classList.remove('open'));
+function updatePower(j){
+  const chg=!!j.chg,hasBat=!!j.bs&&j.bp>=0,pct=hasBat?Math.max(0,Math.min(100,Math.round(j.bp))):-1;
+  const low=!chg&&hasBat&&pct<20,hud=$('pwrHud');
+  hud.className='pwr'+(chg?' chg':(low?' low':''));
+  const col=chg?'#2de08a':(low?'#ff5a6e':'#4cc9f0');
+  $('pRing').setAttribute('stroke',col);
+  $('pArc').setAttribute('stroke',col);
+  $('pArc').setAttribute('stroke-dashoffset',hasBat?(69*(1-pct/100)).toFixed(1):'0');
+  $('pPct').textContent=hasBat?(pct+'%'):'5V';
+  $('pFill').style.width=(hasBat?pct:100)+'%';
+  $('pVolt').textContent=hasBat?(j.bv.toFixed(2)+'V'):'RAIL';
+  $('pStateTxt').textContent=chg?'CHARGING':'ON BATTERY';
+  const pw=typeof j.pw==='number'?j.pw:0,ma=typeof j.ma==='number'?Math.round(j.ma):0;
+  $('pWatt').textContent=pw.toFixed(2)+' W';
+  $('pMa').textContent=ma+' mA';
+  $('pSrc').textContent=j.pm?'INA':'EST';
+  pPhase=(pPhase+1)%12;
+  const amp=Math.min(1,Math.max(.25,pw/1.2));
+  [...$('pWave').children].forEach((b,i)=>{
+    const w=.45+.55*Math.sin((pPhase*.6)+(chg?-i*.9:i*.7));
+    b.style.height=Math.max(3,Math.round(12*amp*w))+'px';
+    b.style.opacity=(.45+.55*w).toFixed(2);
+  });
+  pHist.push(pw);if(pHist.length>40)pHist.shift();
+  if(pHist.length>1){
+    const mn=Math.min(...pHist)*.9,mx=Math.max(...pHist,mn+.1)*1.05;
+    const pts=pHist.map((v,i)=>(i*120/(pHist.length-1)).toFixed(1)+','+(28-((v-mn)/(mx-mn))*24).toFixed(1)).join(' ');
+    $('pSparkLine').setAttribute('points',pts);
+    $('pSparkLine').setAttribute('stroke',col);
+  }
+  $('pPopMode').textContent=chg?'USB 5V IN':'3.7V BOOST';
+  $('pPopState').textContent=chg?'CHARGING':'ON BATTERY';
+  $('pPopBat').textContent=hasBat?(pct+'% ('+j.bv.toFixed(2)+' V)'):'No ADC (wire GPIO0)';
+  $('pPopPwr').textContent=pw.toFixed(2)+' W ('+ma+' mA)';
+  $('pPopSrc').textContent=j.pm?'INA219 I2C (0x40)':'Live Subsystem Est.';
+}
 function axis(id,v){const a=Math.min(1,Math.abs(v)),i=$('b'+id);i.style.left=(v>=0?50:50-a*50)+'%';i.style.width=(a*50)+'%';$('v'+id).textContent=v.toFixed(2)}
 function ui(j){
   if(j.fs>100&&j.fs<400)FSR=j.fs;
+  updatePower(j);
   $('bpm').textContent=j.bpm>0?j.bpm:'--';
   $('cLeads').textContent=j.off?'LEADS OFF':'LEADS OK';$('cLeads').className='chip'+(j.off?' warn':'');
   $('cLink').textContent=j.rssi?'WI-FI '+j.rssi+' dBm':'HOTSPOT';
@@ -493,6 +749,7 @@ static esp_err_t hRoot(httpd_req_t* req) {
 
 // Browser asks for everything after the last ECG sample number it already has.
 static esp_err_t hData(httpd_req_t* req) {
+  lastHttpActivityMs = millis();
   char v[16] = {0};
   uint32_t h = head;
   uint32_t from = qval(req, "seq", v, sizeof v) ? (uint32_t)strtoul(v, nullptr, 10) : 0;
@@ -501,7 +758,7 @@ static esp_err_t hData(httpd_req_t* req) {
   if (cnt > 125) cnt = 125;
 
   String j;
-  j.reserve(1500);
+  j.reserve(1650);
   j += "{\"seq\":";   j += (unsigned long)(from + cnt);
   j += ",\"bpm\":";   j += (int)bpm;
   j += ",\"fs\":";    j += (int)lroundf((float)fsMeas);
@@ -512,6 +769,13 @@ static esp_err_t hData(httpd_req_t* req) {
   j += ",\"walk\":";  j += walking ? 1 : 0;
   j += ",\"cal\":";   j += (unsigned long)cal.flags;
   j += ",\"rssi\":";  j += (WiFi.status() == WL_CONNECTED) ? (int)WiFi.RSSI() : 0;
+  j += ",\"bv\":";    j += String((float)batV, 2);
+  j += ",\"bp\":";    j += (int)lroundf((float)batPct);
+  j += ",\"chg\":";   j += charging ? 1 : 0;
+  j += ",\"pw\":";    j += String((float)batPowerW, 2);
+  j += ",\"ma\":";    j += (int)lroundf((float)batCurrentMa);
+  j += ",\"pm\":";    j += inaOk ? 1 : 0;
+  j += ",\"bs\":";    j += (batAdcPresent || (inaOk && batPct >= 0.0f)) ? 1 : 0;
   j += ",\"pr\":[";   j += (int)pitchDeg; j += ','; j += (int)rollDeg;
   j += "],\"g\":[";   j += String((float)gx, 2); j += ',';
   j += String((float)gy, 2); j += ','; j += String((float)gz, 2);
@@ -597,9 +861,11 @@ bool touchNow() { return digitalRead(PIN_TOUCH) == HIGH; }
 
 void goToSleep() {
   LED_SET(0, 0, 0);                              // a pixel keeps its last colour, so send "off"
+  ledActive = false;
   delay(5);
   sleeping = true;
   stepsRtc = steps;                              // keep the step count through sleep
+  if (batAdcPresent && batV > 2.5f) batV_prev = batV;
   if (web) httpd_stop(web);
   WiFi.mode(WIFI_OFF);
   if (imuStarted) { delay(100); mpuWrite(0x6B, 0x40); }   // MPU6050 into its own sleep mode
@@ -608,7 +874,11 @@ void goToSleep() {
   delay(50);
   Serial.println("Deep sleep. Double tap the touch pad to wake.");
   Serial.flush();
+#if defined(ESP_IDF_VERSION_VAL) && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+  esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << PIN_TOUCH, ESP_GPIO_WAKEUP_GPIO_HIGH);
+#else
   esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_TOUCH, ESP_GPIO_WAKEUP_GPIO_HIGH);
+#endif
   esp_deep_sleep_start();
 }
 
@@ -633,6 +903,7 @@ void setup() {
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) waitForSecondTap();
   else if (!START_ON_POWER_UP) goToSleep();
   LED_SET(0, 0, LED_BLUE);                       // system is active: blue
+  ledActive = true;
   steps = stepsRtc;
 
   pinMode(PIN_LOP, INPUT);
@@ -642,6 +913,7 @@ void setup() {
   notch.init(MAINS_HZ, 10.0f);
   loadCal();
   imuStarted = imuInit();
+  powerInit();
   startWifi();
   startWeb();
   xTaskCreate(sampler, "ecg", 4096, nullptr, 3, nullptr);        // ECG: highest priority
@@ -675,6 +947,13 @@ void loop() {
   bool up = (WiFi.status() == WL_CONNECTED);
   if (up && !wasUp) Serial.printf("Home Wi-Fi joined: http://%s\n", WiFi.localIP().toString().c_str());
   wasUp = up;
+
+  static uint32_t lastPwrMs = 0;
+  if (now - lastPwrMs >= 500) {
+    lastPwrMs = now;
+    if (!imuStarted && inaOk) inaSample();
+    updatePowerTelemetry();
+  }
 
   delay(5);
 }
