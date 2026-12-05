@@ -5,7 +5,7 @@ The firmware targets an ESP32-C3 Super Mini using the Arduino framework. The han
 
 ## Arduino IDE steps
 1. Install Arduino IDE and Espressif ESP32 board support.
-2. Open Firmware/ARC_Reactor_Sensor___Dashboard/ARC_Reactor_Sensor___Dashboard.ino.
+2. Open Firmware/ARC_Reactor_Firmware/ARC_Reactor_Firmware.ino.
 3. Select ESP32C3 Dev Module and enable USB CDC On Boot where available.
 4. Optionally add a local secrets.h beside the sketch with WIFI_SSID, WIFI_PASS, AP_SSID, and AP_PASS. Do not commit credentials.
 5. Compile and record the toolchain and result before uploading.
@@ -20,5 +20,8 @@ From the repository root, run:
 
 This compiles selected algorithms with a host C++ compiler and checks dashboard JavaScript syntax. It does not compile or upload the ESP32 firmware.
 
+## PC dashboard preview
+Open `Tests/dashboard_preview.html` directly in a browser (or serve it with `python -m http.server`) to preview the dashboard layout and top-right power/battery HUD animations using synthetic telemetry before flashing the board.
+
 ## Build record
-No complete ESP32-C3 build, upload, or firmware memory report is recorded in the repository. Record the date, firmware revision, Arduino IDE and ESP32 package versions, board options, compile output, upload result, and warnings when a build is completed.
+- **2026-12-06 (`arduino-cli`, `esp32:esp32:esp32c3:CDCOnBoot=cdc`, ESP32 core `4.0.0`):** PASS — Sketch `1,123,111` bytes (85% flash), globals `41,152` bytes (12% RAM). One pre-existing deprecation warning on `esp_sleep_get_wakeup_cause()`. Board upload and live hardware bench test after the power/battery update remain pending.

@@ -17,6 +17,7 @@ The prototype is currently running live; its successful build and upload are con
 | 9 | Touch and sleep | 20 on/off cycles, single and accidental taps; reliable operation without false triggers | PASS |
 | 10 | Sleep current | Measure current during deep sleep; target to be confirmed | PENDING |
 | 11 | Power-bank mode | Test 0.5 A, 1 A, 2 A; 5 V within 5%; record sag, temperature, protection cutoff | PENDING |
+| 12 | Battery/charge/power HUD | Verify `GPIO0` divider voltage accuracy, `GPIO20` charge detect, optional `INA219` `W`/`mA` vs. multimeter, and live dashboard top-right HUD | PENDING |
 
 ## Computer simulations recorded in the handover
 These are synthetic-input simulations, not human measurements.
@@ -30,7 +31,7 @@ These are synthetic-input simulations, not human measurements.
 | Step counter, walking at 1.4-2.5 steps/s | Correct in tested cases; standing/fidgeting produced no false steps | PASS (simulation) |
 | Body position after calibration | 1400/1400 simulated orientations classified correctly with randomized mounting angles | PASS (simulation) |
 
-## Repository host simulation
-The host suite in ../Tests/TEST_REPORT.md compiled extracted source algorithms using C++17, -Wall, -Wextra, and -Werror. All 12 C++ assertions passed; the embedded dashboard JavaScript passed node --check. Checks covered median filters, notch behavior, six canonical pose vectors, and parallel-calibration fallback.
+## Repository host simulation and firmware compile
+The host suite in ../Tests/TEST_REPORT.md compiled extracted source algorithms using C++17, -Wall, -Wextra, and -Werror. Following the 2026-12-06 power/battery telemetry update, 16 C++ assertions (including Li-ion `voltageToPct` curve checks) passed, embedded dashboard JavaScript passed balanced-delimiter verification, and `arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc` succeeded (`1,123,111` bytes flash, `41,152` bytes RAM).
 
-The host suite does not exercise the full heart-rate or step-counting loops, Wi-Fi, HTTP, FreeRTOS timing, or physical sensors. Do not treat the handover’s earlier simulations and the latest host suite as one test run. See ../Tests/TEST_REPORT.md for exact parameters and rerun instructions.
+The compile and host checks do not exercise live FreeRTOS timing, physical sensors, battery divider/charger hardware, or Wi-Fi/browser rendering on the ESP32-C3 board. See ../Tests/TEST_REPORT.md for earlier baseline parameters.
